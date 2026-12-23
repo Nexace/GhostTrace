@@ -12,6 +12,7 @@ public final class RecorderServer: @unchecked Sendable {
     let transport: IPC.Transport
     var listener: XPCListener?
     private let queue = DispatchQueue(label: "ghosttrace.ipc.accept")
+    private let clientQueue = DispatchQueue(label: "ghosttrace.ipc.clients", qos: .userInitiated, attributes: .concurrent)
     private var source: (any DispatchSourceRead)?
 
     public init(path: String, transport: IPC.Transport = .socket, handler: @escaping @Sendable (Request) async -> Response) {
@@ -39,7 +40,7 @@ public final class RecorderServer: @unchecked Sendable {
             let client = accept(fd, nil, nil)
             guard client >= 0 else { return }
             guard let self else { close(client); return }
-            serve(client)
+            self.clientQueue.async { self.serve(client) }
         }
         source.setCancelHandler { close(fd) }
         source.resume()
@@ -54,7 +55,7 @@ public final class RecorderServer: @unchecked Sendable {
         if transport == .socket { unlink(path) }
     }
 
-    /// Reads the request on the accept queue (bounded by the socket timeout), answers from a task.
+    /// Reads the request and answers off the accept queue so a slow client cannot stall other IPC peers.
     private func serve(_ fd: Int32) {
         func finish(_ response: Response) {
             try? writeMessage(fd, response)

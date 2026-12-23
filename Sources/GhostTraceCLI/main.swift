@@ -3,6 +3,7 @@ import Foundation
 import GhostTraceIPC
 import InvestigationKit
 import MCPBridge
+import os
 import RecorderCore
 
 let usage = """
@@ -65,7 +66,15 @@ let localTime: DateFormatter = {
 }
 
 @MainActor func output(_ response: Response, text: () -> String) {
-    print(json ? String(decoding: try! GhostTraceJSON.encoder().encode(response), as: UTF8.self) : text())
+    if json {
+        if let data = try? GhostTraceJSON.encoder().encode(response) {
+            print(String(decoding: data, as: UTF8.self))
+        } else {
+            print(#"{"apiVersion":1,"error":{"code":"internal_error","message":"Failed to encode response."}}"#)
+        }
+    } else {
+        print(text())
+    }
 }
 
 @MainActor func describe(_ status: RecorderStatus) -> String {
@@ -365,7 +374,9 @@ do {
     case "event":
         guard args.count == 2, let id = UUID(uuidString: args[1]) else { throw ServiceError(.badRequest, "usage: ghosttrace event ID [--json]") }
         let event = try client.event(id: id)
-        output(Response(event: event)) { String(decoding: try! GhostTraceJSON.encoder(pretty: true).encode(event), as: UTF8.self) }
+        output(Response(event: event)) {
+            (try? GhostTraceJSON.encoder(pretty: true).encode(event)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        }
 
     case "investigate":
         let subject = args.count >= 2 ? args[1] : ""
@@ -476,10 +487,25 @@ do {
         let data = try GhostTraceJSON.encoder(pretty: true).encode(document)
         if let file {
             let path = absolute(file)
-            guard !FileManager.default.fileExists(atPath: path) else { throw ServiceError(.badRequest, "\(path) already exists; choose another file.") }
-            guard FileManager.default.createFile(atPath: path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-                throw ServiceError(.internalError, "Couldn't write \(path).")
+            let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else {
+                if errno == EEXIST { throw ServiceError(.badRequest, "\(path) already exists; choose another file.") }
+                if errno == ELOOP { throw ServiceError(.badRequest, "\(path) is a symlink; refusing to write through it.") }
+                throw ServiceError(.internalError, "Couldn't create \(path): \(String(decoding: UnsafeBufferPointer(start: strerror(errno), count: strlen(strerror(errno))).prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)).")
             }
+            defer { close(fd) }
+            let written = data.withUnsafeBytes { buffer -> Bool in
+                guard let base = buffer.baseAddress else { return true }
+                var offset = 0
+                while offset < buffer.count {
+                    let n = write(fd, base + offset, buffer.count - offset)
+                    if n < 0, errno == EINTR { continue }
+                    guard n > 0 else { return false }
+                    offset += n
+                }
+                return true
+            }
+            guard written else { throw ServiceError(.internalError, "Couldn't write \(path): \(String(decoding: UnsafeBufferPointer(start: strerror(errno), count: strlen(strerror(errno))).prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)).") }
             print("Exported \(events.count) events to \(path)" + (includeSensitive ? "." : ", with watched file paths replaced by a hash."))
         } else {
             print(String(decoding: data, as: UTF8.self))
@@ -494,18 +520,74 @@ do {
         switch (args.count, args.dropFirst().first) {
         case (1, _):
             guard !json else { throw ServiceError(.badRequest, "The MCP server always speaks JSON-RPC; drop --json.") }
+            signal(SIGPIPE, SIG_IGN)
+            let accessChecked = OSAllocatedUnfairLock(initialState: false)
             let server = MCPServer { request in
                 let client = RecorderClient(timeout: 30, client: .mcp)
                 // A recorder older than the access switch ignores `client` and would answer without the user's consent.
-                guard try client.status().mcpAccess != nil else {
-                    throw ServiceError(.unsupportedVersion, "This recorder predates AI agent access control, so the MCP server won't use it. Reinstall GhostTrace.")
+                let verified = accessChecked.withLock { $0 }
+                if !verified {
+                    guard try client.status().mcpAccess != nil else {
+                        throw ServiceError(.unsupportedVersion, "This recorder predates AI agent access control, so the MCP server won't use it. Reinstall GhostTrace.")
+                    }
+                    accessChecked.withLock { $0 = true }
                 }
                 return try client.send(request)
             }
-            // Unbuffered writes: the agent waits on each reply.
-            while let line = readLine(strippingNewline: true) {
-                guard !line.isEmpty, let reply = server.handle(Data(line.utf8)) else { continue }
-                FileHandle.standardOutput.write(reply + Data("\n".utf8))
+            let maxLineBytes = 4 << 20
+            var lineBuffer = Data()
+            var chunk = [UInt8](repeating: 0, count: 16 * 1024)
+            var skippingOversized = false
+            func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+                data.withUnsafeBytes { buffer in
+                    guard let base = buffer.baseAddress else { return true }
+                    var offset = 0
+                    while offset < buffer.count {
+                        let n = write(fd, base + offset, buffer.count - offset)
+                        if n < 0, errno == EINTR { continue }
+                        guard n > 0 else { return false }
+                        offset += n
+                    }
+                    return true
+                }
+            }
+            func handleLine(_ data: Data) -> Bool {
+                guard !data.isEmpty, let reply = server.handle(data) else { return true }
+                var frame = reply
+                frame.append(0x0A)
+                return writeAll(STDOUT_FILENO, frame)
+            }
+            outer: while true {
+                let count = read(STDIN_FILENO, &chunk, chunk.count)
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else {
+                    if !skippingOversized, !lineBuffer.isEmpty { _ = handleLine(lineBuffer) }
+                    break
+                }
+                var start = 0
+                while start < count {
+                    if let nl = chunk[start..<count].firstIndex(of: 0x0A) {
+                        if skippingOversized {
+                            skippingOversized = false
+                            let err = Data(#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Request line exceeds maximum size."}}"#.utf8)
+                            if !handleLine(err) { break outer }
+                        } else {
+                            lineBuffer.append(contentsOf: chunk[start..<nl])
+                            if !handleLine(lineBuffer) { break outer }
+                        }
+                        lineBuffer.removeAll(keepingCapacity: true)
+                        start = nl + 1
+                    } else {
+                        if !skippingOversized {
+                            lineBuffer.append(contentsOf: chunk[start..<count])
+                            if lineBuffer.count > maxLineBytes {
+                                lineBuffer.removeAll(keepingCapacity: false)
+                                skippingOversized = true
+                            }
+                        }
+                        break
+                    }
+                }
             }
         case (2, "allow"?), (2, "deny"?):
             let status = try client.configure(mcpAccess: args[1] == "allow")
