@@ -121,9 +121,11 @@ private func all(_ store: EventStore, kind: EventKind? = nil) throws -> [Event] 
     let path = tempPath()
     let garbage = Data(repeating: 0xAB, count: 8192)
     try garbage.write(to: URL(fileURLWithPath: path))
+    chmod(path, 0o644)
     let store = try EventStore(path: path)
     let aside = try #require(store.recoveredCorruptFile)
     #expect(FileManager.default.contents(atPath: aside) == garbage)
+    #expect(try (FileManager.default.attributesOfItem(atPath: aside)[.posixPermissions] as? Int ?? 0) & 0o777 == 0o600)
     try store.insert([event(at: 100)])
     #expect(try all(store).count == 1)
 }
@@ -215,4 +217,23 @@ private func tableExists(_ path: String, _ name: String) -> Bool {
     #expect(summary < .milliseconds(500), "summary: \(summary)")
     #expect(purge < .seconds(10), "purge: \(purge)")
     print("100k events: insert \(insert), page \(page), summary \(summary), purge half \(purge)")
+}
+
+@Test func purgePreservesIntervalEventsEndingWithinRetention() throws {
+    let store = try EventStore(path: tempPath())
+    let oldPoint = event(.appLaunch, at: 100)
+    let oldInterval = event(.eventGap, at: 100, endedAt: 140)
+    let overlappingInterval = event(.eventGap, at: 100, endedAt: 250)
+    let keptPoint = event(.appLaunch, at: 220)
+    try store.insert([oldPoint, oldInterval, overlappingInterval, keptPoint])
+    #expect(try store.purge(before: Date(milliseconds: 200), keepingAtMost: 100) == 2)
+    let ids = Set(try all(store).map(\.id))
+    #expect(ids == [overlappingInterval.id, keptPoint.id])
+}
+
+@Test func embeddedNulRoundTripsThroughSQLite() throws {
+    let store = try EventStore(path: tempPath())
+    let key = "a\u{0}b"
+    try store.setState(key, "hello\u{0}world")
+    #expect(try store.state(key) == "hello\u{0}world")
 }

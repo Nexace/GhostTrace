@@ -33,9 +33,19 @@ public final class EventStore: @unchecked Sendable {
             (db, migrationBackup) = try Self.openAndMigrate(path, migrations)
             recoveredCorruptFile = nil
         } catch let error as StoreError where error.isCorruption {
-            let aside = "\(path).corrupt-\(Int(Date().timeIntervalSince1970))"
+            let stamp = Int(Date().timeIntervalSince1970)
+            var aside = "\(path).corrupt-\(stamp)"
+            if FileManager.default.fileExists(atPath: aside) {
+                aside = "\(path).corrupt-\(stamp)-\(UUID().uuidString.prefix(8))"
+            }
             try FileManager.default.moveItem(atPath: path, toPath: aside)
-            for suffix in ["-wal", "-shm"] { try? FileManager.default.moveItem(atPath: path + suffix, toPath: aside + suffix) }
+            chmod(aside, 0o600)
+            for suffix in ["-wal", "-shm"] {
+                let target = aside + suffix
+                if (try? FileManager.default.moveItem(atPath: path + suffix, toPath: target)) != nil {
+                    chmod(target, 0o600)
+                }
+            }
             (db, migrationBackup) = try Self.openAndMigrate(path, migrations)
             recoveredCorruptFile = aside
         }
@@ -103,15 +113,23 @@ public final class EventStore: @unchecked Sendable {
         try locked(summary)
     }
 
-    /// Retention: drops events that occurred before `cutoff`, then the oldest-inserted beyond `maxRows`.
+    /// Retention: drops events that occurred (and, for intervals, ended) before `cutoff`, then the oldest-inserted beyond `maxRows`.
     @discardableResult
     public func purge(before cutoff: Date, keepingAtMost maxRows: Int) throws -> Int {
         try locked { db in
-            _ = try run(db, "DELETE FROM events WHERE occurred_at < ?", [.int(cutoff.milliseconds)]) { _ in }
-            var deleted = Int(sqlite3_changes(db))
-            _ = try run(db, "DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?)", [.int(Int64(maxRows))]) { _ in }
-            deleted += Int(sqlite3_changes(db))
-            return deleted
+            try exec(db, "BEGIN IMMEDIATE")
+            do {
+                let cutoffMs = cutoff.milliseconds
+                _ = try run(db, "DELETE FROM events WHERE occurred_at < ? AND (ended_at IS NULL OR ended_at < ?)", [.int(cutoffMs), .int(cutoffMs)]) { _ in }
+                var deleted = Int(sqlite3_changes(db))
+                _ = try run(db, "DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?)", [.int(Int64(maxRows))]) { _ in }
+                deleted += Int(sqlite3_changes(db))
+                try exec(db, "COMMIT")
+                return deleted
+            } catch {
+                sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                throw error
+            }
         }
     }
 
@@ -186,7 +204,11 @@ public final class EventStore: @unchecked Sendable {
             var backup: String?
             if version > 0, version < migrations.count {
                 // A consistent copy of the old schema's data, so an upgrade that misbehaves later can be undone by hand.
-                let copy = "\(path).pre-v\(migrations.count)-\(Int(Date().timeIntervalSince1970))"
+                let stamp = Int(Date().timeIntervalSince1970)
+                var copy = "\(path).pre-v\(migrations.count)-\(stamp)"
+                if FileManager.default.fileExists(atPath: copy) {
+                    copy = "\(path).pre-v\(migrations.count)-\(stamp)-\(UUID().uuidString.prefix(8))"
+                }
                 _ = try run(db, "VACUUM INTO ?", [.text(copy)]) { _ in }
                 chmod(copy, 0o600)
                 backup = copy
@@ -233,11 +255,23 @@ private func run<T>(_ db: OpaquePointer, _ sql: String, _ args: [SQLValue] = [],
     defer { sqlite3_finalize(stmt) }
     for (offset, arg) in args.enumerated() {
         let index = Int32(offset + 1)
+        let bindRC: Int32
         switch arg {
-        case .int(let value): sqlite3_bind_int64(stmt, index, value)
-        case .text(let value): sqlite3_bind_text(stmt, index, value, -1, transient)
-        case .null: sqlite3_bind_null(stmt, index)
+        case .int(let value):
+            bindRC = sqlite3_bind_int64(stmt, index, value)
+        case .text(let value):
+            let utf8 = Array(value.utf8)
+            if utf8.isEmpty {
+                bindRC = sqlite3_bind_text(stmt, index, "", 0, transient)
+            } else {
+                bindRC = utf8.withUnsafeBytes { bytes in
+                    sqlite3_bind_text(stmt, index, bytes.baseAddress!.assumingMemoryBound(to: CChar.self), Int32(bytes.count), transient)
+                }
+            }
+        case .null:
+            bindRC = sqlite3_bind_null(stmt, index)
         }
+        guard bindRC == SQLITE_OK else { throw StoreError(db, bindRC) }
     }
     var rows: [T] = []
     while true {
@@ -249,7 +283,9 @@ private func run<T>(_ db: OpaquePointer, _ sql: String, _ args: [SQLValue] = [],
 }
 
 private func text(_ stmt: OpaquePointer, _ column: Int32) -> String {
-    sqlite3_column_text(stmt, column).map { String(cString: $0) } ?? ""
+    // Read the explicit byte count: String(cString:) would stop at an embedded NUL.
+    guard let bytes = sqlite3_column_text(stmt, column) else { return "" }
+    return String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_column_bytes(stmt, column))), as: UTF8.self)
 }
 
 private func blob(_ stmt: OpaquePointer, _ column: Int32) -> Data {
