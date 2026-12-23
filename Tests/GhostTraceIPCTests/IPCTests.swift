@@ -114,7 +114,7 @@ func timesWithoutAZoneAreRejected(text: String) {
     #expect(try TimeArgument.duration("90s") == 90)
     #expect(try TimeArgument.duration("24h") == 86400)
     #expect(try TimeArgument.duration("7d") == 604_800)
-    for bad in ["0h", "h", "5w", "-1d"] {
+    for bad in ["0h", "h", "5w", "-1d", "9223372036854775807d", "9999999999999999999d", "36501d"] {
         #expect(throws: ServiceError.self) { try TimeArgument.duration(bad) }
     }
 }

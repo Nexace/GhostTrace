@@ -114,7 +114,13 @@ extension Date {
     /// Events keep millisecond precision so SQLite columns and JSON agree exactly.
     public init(milliseconds: Int64) { self.init(timeIntervalSince1970: Double(milliseconds) / 1000) }
     public init(roundingToMilliseconds date: Date) { self.init(milliseconds: date.milliseconds) }
-    public var milliseconds: Int64 { Int64((timeIntervalSince1970 * 1000).rounded()) }
+    public var milliseconds: Int64 {
+        let ms = (timeIntervalSince1970 * 1000).rounded()
+        guard ms.isFinite else { return ms.sign == .minus ? .min : .max }
+        if ms >= Double(Int64.max) { return .max }
+        if ms <= Double(Int64.min) { return .min }
+        return Int64(ms)
+    }
 }
 
 /// The one JSON format for storage, IPC and `--json` output: camelCase keys, UTC ISO 8601 timestamps with milliseconds.
@@ -144,7 +150,11 @@ public enum GhostTraceJSON {
 
     /// e.g. `2026-10-26T21:30:00.123Z`. Built by hand because the format style truncates (not rounds) fractions.
     public static func string(from date: Date) -> String {
-        let (seconds, millis) = date.milliseconds.quotientAndRemainder(dividingBy: 1000)
+        var (seconds, millis) = date.milliseconds.quotientAndRemainder(dividingBy: 1000)
+        if millis < 0 {
+            seconds -= 1
+            millis += 1000
+        }
         let whole = Date(timeIntervalSince1970: TimeInterval(seconds)).formatted(.iso8601)
         return whole.dropLast() + String(format: ".%03ldZ", Int(millis))
     }
@@ -162,7 +172,7 @@ extension Event {
         return copy
     }
 
-    static func redact(_ text: String) -> String {
+    public static func redact(_ text: String) -> String {
         "redacted-" + SHA256.hash(data: Data(text.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
     }
 }

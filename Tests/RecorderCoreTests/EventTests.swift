@@ -151,3 +151,24 @@ func previousRunLeavesAGapLabelledByHowItEnded(cleanStop: Bool, reason: GapReaso
     ingestor.submit(Event(kind: .wake, source: "t", clock: clock))
     #expect(calls.count == 2)
 }
+
+@Test func pre1970DatesEncodeAndRoundTripValidISO8601() throws {
+    let cases: [(Int64, String)] = [
+        (-500, "1969-12-31T23:59:59.500Z"),
+        (-1000, "1969-12-31T23:59:59.000Z"),
+        (-1500, "1969-12-31T23:59:58.500Z"),
+    ]
+    for (ms, expected) in cases {
+        let date = Date(milliseconds: ms)
+        #expect(GhostTraceJSON.string(from: date) == expected)
+        let encoded = try GhostTraceJSON.encoder().encode(date)
+        #expect(String(decoding: encoded, as: UTF8.self) == "\"\(expected)\"")
+        let decoded = try GhostTraceJSON.decoder().decode(Date.self, from: encoded)
+        #expect(decoded.milliseconds == ms)
+    }
+}
+
+@Test func extremeDatesClampMillisecondsInsteadOfTrapping() {
+    #expect(Date(timeIntervalSince1970: 1e30).milliseconds == .max)
+    #expect(Date(timeIntervalSince1970: -1e30).milliseconds == .min)
+}
