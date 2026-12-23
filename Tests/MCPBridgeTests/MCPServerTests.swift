@@ -155,3 +155,54 @@ private final class FakeRecorder: @unchecked Sendable {
     #expect(Request(method: .configure, systemMonitor: false, client: .mcp).mcpRefusal(accessAllowed: true)?.code == .permissionDenied)
     #expect(Request(method: .pause).mcpRefusal(accessAllowed: false) == nil, "the CLI and the app aren't gated")
 }
+
+@Test func watchedPathsAreRedactedInStatusFileChangesAndDiskFindings() throws {
+    let fake = FakeRecorder()
+    let secretFolder = "/Users/me/Secret"
+    let secretFile = "/Users/me/Secret/plan.txt"
+    let watch = WatchedPath(path: secretFolder, since: clock.now())
+    fake.response = Response(status: RecorderStatus(state: .running, pid: 1, startedAt: clock.now(), pausedAt: nil,
+                                                    databasePath: "/db", eventCount: 0, retainedSince: nil,
+                                                    retentionDays: 30, droppedEvents: 0, capabilities: [],
+                                                    watchedPaths: [watch]))
+    let statusText = try #require((try call(fake.server, "get_recording_status")["content"] as? [[String: Any]])?.first?["text"] as? String)
+    #expect(!statusText.contains("Secret") && statusText.contains("redacted-"))
+
+    let changeEvent = Event(kind: .fileChange, source: "fsevents", subject: Subject(path: secretFile),
+                            payload: ["path": secretFile], privacyClass: .sensitive, clock: clock)
+    let finding = Finding(confidence: .observed, statement: "FSEvents reported a change to \(secretFile).", basis: "b", evidence: [changeEvent.id])
+    let change = FileChange(at: clock.now(), endedAt: nil, path: secretFile, changes: ["modified"],
+                            summary: "Changed \(secretFile).", findings: [finding])
+    fake.response = Response(fileChangeInvestigation: FileChangeInvestigation(
+        path: secretFile, from: clock.now(), to: clock.now(), watchedBy: watch, changes: [change],
+        limits: [Limit(statement: "\(secretFolder) has been watched.", evidence: [])], evidence: [changeEvent]))
+    let fileText = try #require((try call(fake.server, "investigate_file_change", ["path": secretFile])["content"] as? [[String: Any]])?.first?["text"] as? String)
+    #expect(!fileText.contains("Secret") && !fileText.contains("plan.txt") && fileText.contains("redacted-"))
+
+    let diskFinding = Finding(confidence: .correlated,
+                              statement: "2 file changes were recorded in the watched folder \(secretFolder) during this.",
+                              basis: "b", evidence: [changeEvent.id])
+    let incident = DiskIncident(from: clock.now(), to: clock.now(), written: 100, summary: "s", findings: [diskFinding])
+    fake.response = Response(diskInvestigation: DiskInvestigation(from: clock.now(), to: clock.now(),
+                                                                  incidents: [incident], limits: [], evidence: [changeEvent]))
+    let diskText = try #require((try call(fake.server, "investigate_disk")["content"] as? [[String: Any]])?.first?["text"] as? String)
+    #expect(!diskText.contains("Secret") && diskText.contains("redacted-"))
+}
+
+@Test func jsonRPCConformanceRejectsInvalidMessagesAndNonObjectArguments() throws {
+    let server = FakeRecorder().server
+    for nonObject in ["123", "\"hello\"", "[1,2]", "true"] {
+        let raw = try #require(server.handle(Data(nonObject.utf8)))
+        let decoded = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
+        #expect((decoded?["error"] as? [String: Any])?["code"] as? Int == -32600, nonObject)
+    }
+    let badVersion = try #require(try exchange(server, ["jsonrpc": "1.0", "id": 1, "method": "ping"]))
+    #expect((badVersion["error"] as? [String: Any])?["code"] as? Int == -32600)
+    let badID = try #require(try exchange(server, ["jsonrpc": "2.0", "id": true, "method": "ping"]))
+    #expect((badID["error"] as? [String: Any])?["code"] as? Int == -32600)
+    let badParams = try #require(try exchange(server, ["jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": [1, 2]]))
+    #expect((badParams["error"] as? [String: Any])?["code"] as? Int == -32602)
+    let badArgs = try #require(try exchange(server, ["jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                                     "params": ["name": "get_recording_status", "arguments": "nope"]]))
+    #expect((badArgs["error"] as? [String: Any])?["code"] as? Int == -32602)
+}

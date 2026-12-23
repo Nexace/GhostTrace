@@ -26,12 +26,37 @@ public struct MCPServer: Sendable {
 
     /// One message in, at most one out: notifications and stray responses get no reply.
     public func handle(_ line: Data) -> Data? {
-        guard let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+        let parsed: Any
+        do {
+            parsed = try JSONSerialization.jsonObject(with: line, options: [.fragmentsAllowed])
+        } catch {
             return reply(id: NSNull(), error: (-32700, "Parse error", nil))
         }
-        guard let id = message["id"], !(id is NSNull) else { return nil }
+        guard let message = parsed as? [String: Any] else {
+            return reply(id: NSNull(), error: (-32600, "Invalid Request", nil))
+        }
+        let rawID = message["id"]
+        if let rawID, !(rawID is NSNull) {
+            let isString = rawID is String
+            let isNumber = (rawID as? NSNumber).map { CFGetTypeID($0) != CFBooleanGetTypeID() } ?? false
+            guard isString || isNumber else {
+                return reply(id: NSNull(), error: (-32600, "Invalid Request", nil))
+            }
+        }
+        guard message["jsonrpc"] as? String == "2.0" else {
+            return rawID != nil ? reply(id: rawID!, error: (-32600, "Invalid Request", nil)) : nil
+        }
+        guard let id = rawID, !(id is NSNull) else { return nil }
         guard let method = message["method"] as? String else { return message["result"] != nil || message["error"] != nil ? nil : reply(id: id, error: (-32600, "Invalid Request", nil)) }
-        let params = message["params"] as? [String: Any] ?? [:]
+        let params: [String: Any]
+        if let rawParams = message["params"] {
+            guard let object = rawParams as? [String: Any] else {
+                return reply(id: id, error: (-32602, "Invalid params", nil))
+            }
+            params = object
+        } else {
+            params = [:]
+        }
         if let requested = (params["_meta"] as? [String: Any])?[Self.versionKey] as? String, !Self.modernVersions.contains(requested) {
             return reply(id: id, error: (-32022, "Unsupported protocol version", ["supported": Self.modernVersions, "requested": requested]))
         }
@@ -51,7 +76,16 @@ public struct MCPServer: Sendable {
             guard let name = params["name"] as? String, let tool = Self.tools.first(where: { $0.name == name }) else {
                 return reply(id: id, error: (-32602, "Unknown tool: \(params["name"] ?? "none")", nil))
             }
-            return reply(id: id, result: call(tool, params["arguments"] as? [String: Any] ?? [:]))
+            let arguments: [String: Any]
+            if let rawArguments = params["arguments"] {
+                guard let object = rawArguments as? [String: Any] else {
+                    return reply(id: id, error: (-32602, "Invalid params: 'arguments' must be an object.", nil))
+                }
+                arguments = object
+            } else {
+                arguments = [:]
+            }
+            return reply(id: id, result: call(tool, arguments))
         default:
             return reply(id: id, error: (-32601, "Method not found: \(method)", nil))
         }
@@ -63,11 +97,7 @@ public struct MCPServer: Sendable {
             if let extra = arguments.keys.first(where: { tool.properties[$0] == nil }) {
                 throw ServiceError(.badRequest, "\(tool.name) doesn't take '\(extra)'.")
             }
-            var response = try send(try tool.request(Arguments(values: arguments)))
-            // Same rule as `ghosttrace export`: watched paths in listings aren't handed to an agent.
-            if let events = response.page?.events { response.page?.events = events.map { $0.redacted() } }
-            response.event = response.event?.redacted()
-            if let events = response.diskInvestigation?.evidence { response.diskInvestigation?.evidence = events.map { $0.redacted() } }
+            let response = Self.redact(try send(try tool.request(Arguments(values: arguments))))
             var data = try GhostTraceJSON.encoder().encode(response)
             if tool.name.hasPrefix("investigate_") { data = try Self.slimEvidence(data) }
             // Text only: `structuredContent` too would send every result twice, and a day of wakes is already about 150 KB.
@@ -75,6 +105,112 @@ public struct MCPServer: Sendable {
         } catch {
             let message = (error as? ServiceError).map { "\($0.code.rawValue): \($0.message)" } ?? "\(error)"
             return ["content": [["type": "text", "text": message]], "isError": true]
+        }
+    }
+
+    /// Single redaction seam for all MCP responses: watched paths, sensitive event paths, and any text quoting them
+    /// are replaced with `redacted-<hash>` before leaving the bridge.
+    static func redact(_ response: Response) -> Response {
+        var copy = response
+        var sensitive = Set<String>()
+        func collect(_ events: [Event]) {
+            for event in events {
+                if event.privacyClass == .sensitive, let path = event.subject?.path { sensitive.insert(path) }
+                if let path = event.payload["path"] { sensitive.insert(path) }
+            }
+        }
+        if var watched = copy.status?.watchedPaths {
+            sensitive.formUnion(watched.map(\.path))
+            for i in watched.indices { watched[i].path = Event.redact(watched[i].path) }
+            copy.status?.watchedPaths = watched
+        }
+        if let events = copy.page?.events {
+            collect(events)
+            copy.page?.events = events.map { $0.redacted() }
+        }
+        if let event = copy.event {
+            collect([event])
+            copy.event = event.redacted()
+        }
+        if let events = copy.investigation?.evidence {
+            collect(events)
+            copy.investigation?.evidence = events.map { $0.redacted() }
+        }
+        if let events = copy.memoryInvestigation?.evidence {
+            collect(events)
+            copy.memoryInvestigation?.evidence = events.map { $0.redacted() }
+        }
+        if let events = copy.batteryInvestigation?.evidence {
+            collect(events)
+            copy.batteryInvestigation?.evidence = events.map { $0.redacted() }
+        }
+        if let events = copy.networkInvestigation?.evidence {
+            collect(events)
+            copy.networkInvestigation?.evidence = events.map { $0.redacted() }
+        }
+        if var file = copy.fileChangeInvestigation {
+            collect(file.evidence)
+            if var watch = file.watchedBy {
+                sensitive.insert(watch.path)
+                sensitive.insert(file.path)
+                watch.path = Event.redact(watch.path)
+                file.watchedBy = watch
+            }
+            for change in file.changes { sensitive.insert(change.path) }
+            let ordered = sensitive.sorted { $0.count > $1.count }
+            file.path = redactText(file.path, paths: ordered)
+            file.changes = file.changes.map { change in
+                var c = change
+                c.path = Event.redact(c.path)
+                c.summary = redactText(c.summary, paths: ordered)
+                c.findings = c.findings.map { f in
+                    var f = f
+                    f.statement = redactText(f.statement, paths: ordered)
+                    f.basis = redactText(f.basis, paths: ordered)
+                    return f
+                }
+                return c
+            }
+            file.limits = file.limits.map { l in
+                var l = l
+                l.statement = redactText(l.statement, paths: ordered)
+                return l
+            }
+            file.evidence = file.evidence.map { $0.redacted() }
+            copy.fileChangeInvestigation = file
+        }
+        if var disk = copy.diskInvestigation {
+            collect(disk.evidence)
+            let ordered = sensitive.sorted { $0.count > $1.count }
+            disk.incidents = disk.incidents.map { incident in
+                var incident = incident
+                incident.summary = redactText(incident.summary, paths: ordered)
+                incident.findings = incident.findings.map { finding in
+                    var finding = finding
+                    finding.statement = redactWatchedFolderPhrase(redactText(finding.statement, paths: ordered))
+                    finding.basis = redactText(finding.basis, paths: ordered)
+                    return finding
+                }
+                return incident
+            }
+            disk.evidence = disk.evidence.map { $0.redacted() }
+            copy.diskInvestigation = disk
+        }
+        return copy
+    }
+
+    private static func redactText(_ text: String, paths: [String]) -> String {
+        var result = text
+        for path in paths where !path.isEmpty && result.contains(path) {
+            result = result.replacingOccurrences(of: path, with: Event.redact(path))
+        }
+        return result
+    }
+
+    private static func redactWatchedFolderPhrase(_ text: String) -> String {
+        text.replacing(/in the watched folder (.+?) during this\./) { match in
+            let folder = String(match.1)
+            return "in the watched folder \(folder.hasPrefix("redacted-") ? folder : Event.redact(folder)) during this."
         }
     }
 
