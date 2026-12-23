@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import RecorderCore
 
 /// Imports selected lines of `pmset -g log` (powerd's own record) as `diagnostic` events with quality `imported`:
@@ -16,14 +17,37 @@ public enum PowerLog {
 
     /// Runs `/usr/bin/pmset -g log` (no privileges needed; takes about 3 s for a week of log). The output (about 5 MB)
     /// is read in chunks and only the first line and the kept lines are returned, so the recorder's memory stays small.
-    public static func read() throws -> String {
+    public static func read(timeout: TimeInterval = 30) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         process.arguments = ["-g", "log"]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        process.terminationHandler = { _ in
+            finished.withLock { $0 = true }
+            exited.signal()
+        }
         try process.run()
+        let pid = process.processIdentifier
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            finished.withLock { if !$0 { kill(pid, SIGTERM) } }
+        }
+        timer.resume()
+        defer {
+            timer.cancel()
+            if finished.withLock({ !$0 }) {
+                kill(pid, SIGTERM)
+                if exited.wait(timeout: .now() + 1) == .timedOut {
+                    finished.withLock { if !$0 { kill(pid, SIGKILL) } }
+                }
+            }
+        }
+
         var kept: [String] = []
         var partial = Data()
         let handle = pipe.fileHandleForReading
@@ -35,6 +59,12 @@ public enum PowerLog {
                 if kept.isEmpty || type(of: Substring(text)).map(self.kept.contains) == true { kept.append(text) }
             }
             partial = Data(partial[partial.index(after: lastNewline)...])
+        }
+        if !partial.isEmpty {
+            for line in partial.split(separator: UInt8(ascii: "\n")) {
+                let text = String(decoding: line, as: UTF8.self)
+                if kept.isEmpty || type(of: Substring(text)).map(self.kept.contains) == true { kept.append(text) }
+            }
         }
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw CollectorError.commandFailed("pmset -g log exited with status \(process.terminationStatus)") }

@@ -138,7 +138,8 @@ public struct ResourceSample: Codable, Sendable, Equatable {
 
     /// The sample travels as JSON in the string payload, with a few readable keys beside it for `ghosttrace events`.
     public func event(at: Date? = nil, clock: RecorderClock) -> Event {
-        let json = String(decoding: try! GhostTraceJSON.encoder().encode(self), as: UTF8.self)
+        let data = (try? GhostTraceJSON.encoder().encode(self)) ?? Data("{}".utf8)
+        let json = String(decoding: data, as: UTF8.self)
         return Event(kind: .resourceSample, source: Self.source, occurredAt: at,
                      payload: [Self.payloadKey: json, "memory_used": Self.bytes(memoryUsed), "pressure": pressure.rawValue],
                      quality: .sampled,

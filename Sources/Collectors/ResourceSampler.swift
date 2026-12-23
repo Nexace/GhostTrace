@@ -264,8 +264,10 @@ public final class ResourceSampler: Collector, @unchecked Sendable {
     static func systemMemory() -> (total: UInt64, used: UInt64, compressed: UInt64, swap: UInt64, pressure: MemoryPressure)? {
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
         let rc = withUnsafeMutablePointer(to: &stats) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count) }
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics64(host, HOST_VM_INFO64, $0, &count) }
         }
         guard rc == KERN_SUCCESS else { return nil }
         let page = UInt64(getpagesize())

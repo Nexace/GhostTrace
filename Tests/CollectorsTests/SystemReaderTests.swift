@@ -35,8 +35,9 @@ import Testing
         guard Int32(header.ifm_type) == RTM_IFINFO2 else { continue }
         var name = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
         guard if_indextoname(UInt32(header.ifm_index), &name) != nil else { continue }
-        let expected = String(cString: name).hasPrefix("en")
-        #expect(SystemReader.isEthernetName(buffer, link: offset + MemoryLayout<if_msghdr2>.size, end: offset + Int(header.ifm_msglen)) == expected, "\(String(cString: name))")
+        let interfaceName = String(decoding: name.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+        let expected = interfaceName.hasPrefix("en")
+        #expect(SystemReader.isEthernetName(buffer, link: offset + MemoryLayout<if_msghdr2>.size, end: offset + Int(header.ifm_msglen)) == expected, "\(interfaceName)")
         checked += 1
         ethernet += expected ? 1 : 0
     }

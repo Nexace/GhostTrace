@@ -29,18 +29,29 @@ public final class FileWatcher: Collector, @unchecked Sendable {
     private var inSecond = 0
     private var dropped = 0
     private var droppedSince: Date?
+    private var droppedTimer: (any DispatchSourceTimer)?
     /// FSEvents ids: the system's latest when the stream started, and the highest delivered since.
     private var startID: FSEventStreamEventId = 0
     private var lastID: FSEventStreamEventId = 0
     /// Asked for by `replayChanges`, used by the next stream start.
     private var replay: (since: FSEventStreamEventId, from: Date)?
     /// A replay in progress: history items are merged per path until FSEvents says the history is done.
-    private var history: (since: FSEventStreamEventId, from: Date, to: Date, flags: [String: FSEventStreamEventFlags], lost: Bool)?
+    private var history: (since: FSEventStreamEventId, from: Date, to: Date, flags: [String: FSEventStreamEventFlags], overflow: Int, lost: Bool)?
 
     /// Changes at or under `excluding` (GhostTrace's own data folder) are never reported, so the database can't feed itself.
     public init(excluding: String, clock: RecorderClock = .live) {
         self.excluding = Self.canonicalPath(excluding)
         self.clock = clock
+    }
+
+    deinit {
+        droppedTimer?.cancel()
+        droppedTimer = nil
+        if let stream {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
     }
 
     public func status() -> CapabilityStatus {
@@ -130,7 +141,7 @@ public final class FileWatcher: Collector, @unchecked Sendable {
         }
         self.stream = stream
         lastDeliveryAt = clock.now()
-        if let replay { history = (replay.since, replay.from, lastDeliveryAt!, [:], false) }
+        if let replay { history = (replay.since, replay.from, lastDeliveryAt!, [:], 0, false) }
         replay = nil
     }
 
@@ -153,7 +164,13 @@ public final class FileWatcher: Collector, @unchecked Sendable {
                 } else if item.flags & (lostFlags | FSEventStreamEventFlags(kFSEventStreamEventFlagEventIdsWrapped)) != 0 {
                     history!.lost = true
                 } else if item.path != excluding, !item.path.hasPrefix(excluding + "/") {
-                    history!.flags[item.path, default: 0] |= item.flags
+                    if history!.flags[item.path] != nil {
+                        history!.flags[item.path]! |= item.flags
+                    } else if history!.flags.count < Self.maxReplayedPaths {
+                        history!.flags[item.path] = item.flags
+                    } else {
+                        history!.overflow += 1
+                    }
                 }
                 continue
             }
@@ -172,7 +189,10 @@ public final class FileWatcher: Collector, @unchecked Sendable {
             }
             inSecond += 1
             guard inSecond <= Self.maxEventsPerSecond else {
-                if dropped == 0 { droppedSince = now }
+                if dropped == 0 {
+                    droppedSince = now
+                    scheduleDropFlush()
+                }
                 dropped += 1
                 continue
             }
@@ -196,7 +216,7 @@ public final class FileWatcher: Collector, @unchecked Sendable {
                       clock: clock))
         }
         let paths = replayed.flags.keys.sorted()
-        for path in paths.prefix(Self.maxReplayedPaths) {
+        for path in paths {
             let (changes, kind) = Self.describe(replayed.flags[path]!)
             var payload = ["changes": changes.joined(separator: ","), "replayed": "true"]
             payload["item"] = kind
@@ -204,14 +224,28 @@ public final class FileWatcher: Collector, @unchecked Sendable {
                        subject: Subject(path: path), payload: payload, quality: .inferred, privacyClass: .sensitive,
                        provenance: Self.historyProvenance, clock: clock))
         }
-        if paths.count > Self.maxReplayedPaths {
+        if replayed.overflow > 0 {
             emit(.gap(from: replayed.from, to: replayed.to, reason: .watchDropped,
-                      detail: ["dropped_count": String(paths.count - Self.maxReplayedPaths), "replayed": "true"],
+                      detail: ["dropped_count": String(replayed.overflow), "replayed": "true"],
                       provenance: "More than \(Self.maxReplayedPaths) items changed while GhostTrace wasn't running; the rest were not recorded.", clock: clock))
         }
     }
 
+    private func scheduleDropFlush() {
+        guard droppedTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(2))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.flushDropped(now: self.clock.now())
+        }
+        timer.resume()
+        droppedTimer = timer
+    }
+
     private func flushDropped(now: Date) {
+        droppedTimer?.cancel()
+        droppedTimer = nil
         guard dropped > 0, let since = droppedSince, let emit else { return }
         emit(.gap(from: since, to: now, reason: .watchDropped, detail: ["dropped_count": String(dropped)],
                   provenance: "More than \(Self.maxEventsPerSecond) file changes a second; the rest were not recorded.", clock: clock))

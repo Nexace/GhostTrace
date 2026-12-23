@@ -96,7 +96,11 @@ public enum NetTop {
         switch result {
         case let .success(entries):
             let active = entries.filter { $0.received + $0.sent > 0 }.sorted { $0.received + $0.sent > $1.received + $1.sent }
-            payload["entries"] = String(decoding: try! GhostTraceJSON.encoder().encode(active), as: UTF8.self)
+            if let data = try? GhostTraceJSON.encoder().encode(active) {
+                payload["entries"] = String(decoding: data, as: UTF8.self)
+            } else {
+                payload["error"] = "Failed to encode nettop entries."
+            }
         case let .failure(error):
             switch error {
             case let .commandFailed(message), let .permissionMissing(message): payload["error"] = message
