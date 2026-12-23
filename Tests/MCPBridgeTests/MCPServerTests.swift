@@ -194,7 +194,7 @@ private final class FakeRecorder: @unchecked Sendable {
     for nonObject in ["123", "\"hello\"", "[1,2]", "true"] {
         let raw = try #require(server.handle(Data(nonObject.utf8)))
         let decoded = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
-        #expect((decoded?["error"] as? [String: Any])?["code"] as? Int == -32600, nonObject)
+        #expect((decoded?["error"] as? [String: Any])?["code"] as? Int == -32600, "\(nonObject)")
     }
     let badVersion = try #require(try exchange(server, ["jsonrpc": "1.0", "id": 1, "method": "ping"]))
     #expect((badVersion["error"] as? [String: Any])?["code"] as? Int == -32600)
