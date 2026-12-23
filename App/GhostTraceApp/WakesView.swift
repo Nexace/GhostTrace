@@ -17,6 +17,8 @@ struct WakesView: View {
     @State private var expanded: Date?
     @State private var problem: ServiceError?
     @State private var busy = false
+    @State private var task: Task<Void, Never>?
+    @State private var requestGeneration = 0
     /// The recorder reads the power log first, which takes a few seconds.
     private let client = RecorderClient(timeout: 30)
 
@@ -95,10 +97,14 @@ struct WakesView: View {
 
     /// The client blocks on IPC, so it runs off the main actor.
     private func run() {
+        task?.cancel()
+        requestGeneration += 1
+        let generation = requestGeneration
         busy = true
         let (client, window) = (client, window)
-        Task {
+        task = Task {
             let result = await Task.detached { Result { try client.investigateWake(window) } }.value
+            guard !Task.isCancelled, generation == requestGeneration else { return }
             switch result {
             case .success(let value):
                 investigation = value
