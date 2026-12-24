@@ -26,6 +26,8 @@ struct EventTimelineView: View {
     @State private var showInspector: Bool
     @State private var problem: ServiceError?
     @State private var busy = false
+    @State private var task: Task<Void, Never>?
+    @State private var requestGeneration = 0
     private let client = RecorderClient()
 
     /// `selecting` opens the inspector on that event (an alert's notification was clicked).
@@ -127,10 +129,13 @@ struct EventTimelineView: View {
 
     /// Pages back from now, so the cap keeps the newest events.
     private func load() {
+        task?.cancel()
+        requestGeneration += 1
+        let generation = requestGeneration
         busy = true
         let (client, kind, now) = (client, kind, Date())
         let query = EventQuery(from: now.addingTimeInterval(-span.rawValue), to: now, kind: kind, limit: EventQuery.maxLimit, newestFirst: true)
-        Task {
+        task = Task {
             let result = await Task.detached { () -> Result<(events: [Event], truncated: Bool, retainedSince: Date?), any Error> in
                 Result {
                     var query = query
@@ -145,6 +150,7 @@ struct EventTimelineView: View {
                     return (Array(all.prefix(Self.maxEvents)), query.cursor != nil || all.count > Self.maxEvents, retained)
                 }
             }.value
+            guard !Task.isCancelled, generation == requestGeneration else { return }
             switch result {
             case .success(let value):
                 (events, truncated, retainedSince) = value

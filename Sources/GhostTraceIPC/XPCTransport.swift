@@ -27,7 +27,15 @@ extension IPC {
 struct Envelope: Codable {
     var json: Data
 
-    init(_ response: Response) { json = (try? GhostTraceJSON.encoder().encode(response)) ?? Data() }
+    init(_ response: Response) {
+        do {
+            json = try GhostTraceJSON.encoder().encode(response)
+        } catch {
+            let fallback = Response.failure(.internalError, "Failed to encode response: \(error)")
+            json = (try? GhostTraceJSON.encoder().encode(fallback))
+                ?? Data(#"{"apiVersion":1,"error":{"code":"internal_error","message":"Failed to encode response."}}"#.utf8)
+        }
+    }
     init(json: Data) { self.json = json }
 }
 

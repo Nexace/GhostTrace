@@ -254,6 +254,10 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     private var pendingSelection: UUID?
     /// macOS won't show GhostTrace's banners: refused, alerts style None, or asking or posting failed. The menu says so.
     private var bannersBlocked = false
+    /// Cached recorder status so opening the menu never blocks the main thread on IPC.
+    private var cachedStatus: RecorderStatus?
+    private var deliveringAlerts = false
+    private var alertDeliveryPending = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // The launch event says whether macOS opened the app as a login item (only readable before launch finishes).
@@ -293,11 +297,21 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Rebuilt each time the menu opens, so the recording state is current.
+    /// Rebuilt each time the menu opens from cached state, then refreshed off the main thread.
     func menuNeedsUpdate(_ menu: NSMenu) {
+        buildMenu(menu, status: cachedStatus)
         Task { await refreshBanners() }
+        Task {
+            let status = await Task.detached { try? RecorderClient(timeout: 1).status() }.value
+            if status != cachedStatus {
+                cachedStatus = status
+                buildMenu(menu, status: status)
+            }
+        }
+    }
+
+    private func buildMenu(_ menu: NSMenu, status: RecorderStatus?) {
         menu.removeAllItems()
-        let status = try? RecorderClient(timeout: 1).status()
         let state = switch status?.state {
         case .running: "Recording"
         case .paused: "Paused"
@@ -398,17 +412,33 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     @objc private func togglePause() {
-        let client = RecorderClient(timeout: 2)
-        do {
-            _ = try client.status().state == .paused ? client.resume() : client.pause()
-        } catch {
-            show(error)
+        Task {
+            let result = await Task.detached {
+                Result {
+                    let client = RecorderClient(timeout: 2)
+                    return try client.status().state == .paused ? client.resume() : client.pause()
+                }
+            }.value
+            switch result {
+            case .success(let status): cachedStatus = status
+            case .failure(let error): show(error)
+            }
         }
     }
 
     @objc private func toggleAgentAccess() {
-        let client = RecorderClient(timeout: 2)
-        do { _ = try client.configure(mcpAccess: try client.status().mcpAccess != true) } catch { show(error) }
+        Task {
+            let result = await Task.detached {
+                Result {
+                    let client = RecorderClient(timeout: 2)
+                    return try client.configure(mcpAccess: try client.status().mcpAccess != true)
+                }
+            }.value
+            switch result {
+            case .success(let status): cachedStatus = status
+            case .failure(let error): show(error)
+            }
+        }
     }
 
     /// The client blocks on IPC for up to 4 s, so it runs off the main actor. The menu reads the new state when next opened.
@@ -431,7 +461,19 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     /// Posts a banner for each alert that started since the last one shown (ended alerts only move the marker). Alerts are fetched, not carried by the notification,
     /// so a missed signal is made up at the next one. Remembered even when alerts are off, so turning them on isn't a flood.
     private func deliverAlerts() {
+        if deliveringAlerts {
+            alertDeliveryPending = true
+            return
+        }
+        deliveringAlerts = true
         Task {
+            defer {
+                deliveringAlerts = false
+                if alertDeliveryPending {
+                    alertDeliveryPending = false
+                    deliverAlerts()
+                }
+            }
             let now = Date()
             let query = EventQuery(from: now.addingTimeInterval(-15 * 60), to: now, kind: .alert)
             let events = await Task.detached { try? RecorderClient(timeout: 2).events(query).events }.value ?? []
@@ -466,7 +508,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         let blocked = failed || (settings.authorizationStatus == .notDetermined ? bannersBlocked : !allowed)
         guard blocked != bannersBlocked else { return }
         bannersBlocked = blocked
-        if let menu = item?.menu { menuNeedsUpdate(menu) }
+        if let menu = item?.menu { buildMenu(menu, status: cachedStatus) }
     }
 
     @objc private func openNotificationSettings() {

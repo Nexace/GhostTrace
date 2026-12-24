@@ -231,11 +231,17 @@ public enum TimeArgument {
         throw ServiceError(.badRequest, "'\(text)' is not an ISO 8601 time with a zone. Use e.g. 2026-10-27T02:00:00+05:30 or 2026-10-26T20:30:00Z.")
     }
 
+    public static let maxDuration: TimeInterval = 100 * 365 * 86400
+
     /// `90s`, `30m`, `24h`, `7d`.
     public static func duration(_ text: String) throws -> TimeInterval {
         let units: [Character: TimeInterval] = ["s": 1, "m": 60, "h": 3600, "d": 86400]
         guard let unit = text.last.flatMap({ units[$0] }), let count = Int(text.dropLast()), count > 0 else {
             throw ServiceError(.badRequest, "'\(text)' is not a duration. Use a positive number followed by s, m, h or d, e.g. 24h.")
+        }
+        let maxCount = maxDuration / unit
+        guard Double(count) <= maxCount else {
+            throw ServiceError(.badRequest, "'\(text)' is too large. Maximum duration is 36500d.")
         }
         return TimeInterval(count) * unit
     }

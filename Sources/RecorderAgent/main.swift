@@ -3,6 +3,7 @@ import Collectors
 import EventStore
 import Foundation
 import GhostTraceIPC
+import os
 import RecorderCore
 
 func fail(_ message: String) -> Never {
@@ -43,7 +44,10 @@ let server = RecorderServer(path: GhostTracePaths.socket, transport: transport) 
     return response
 }
 
-func shutdown(exitCode: Int32) async -> Never {
+let shuttingDown = OSAllocatedUnfairLock(initialState: false)
+
+func shutdown(exitCode: Int32) async {
+    guard shuttingDown.withLock({ let was = $0; $0 = true; return !was }) else { return }
     server.stop()
     await recorder.shutdown()
     exit(exitCode)

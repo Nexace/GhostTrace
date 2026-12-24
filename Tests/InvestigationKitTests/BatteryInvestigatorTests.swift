@@ -224,3 +224,13 @@ private func investigate(_ events: [Event]) -> BatteryInvestigation {
     #expect(!session.findings.contains { $0.confidence == .likely })
     #expect(session.findings.contains { $0.confidence == .unknown && $0.statement.contains("main cause") })
 }
+
+@Test func sameMillisecondSamplesDoNotTrapOrProduceNonFiniteDrain() throws {
+    for (first, second) in [(80, 79), (80, 80)] {
+        let events = [sample(0, charge: first, watts: 10), sample(0, charge: second, watts: 10)]
+        let result = investigate(events)
+        let session = try #require(result.sessions.first)
+        #expect(session.drainPerHour.isFinite && session.drainPerHour == 0)
+        _ = try GhostTraceJSON.encoder().encode(result)
+    }
+}

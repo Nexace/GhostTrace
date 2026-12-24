@@ -75,7 +75,9 @@ public enum ResourceAnalyzer {
         let width = to.timeIntervalSince(from) / Double(min(max(points, 1), maxPoints))
         // A sample's span is the time since the previous stored one. The first in the window has none, so its bytes aren't counted in rates.
         let spans = [nil] + zip(samples, samples.dropFirst()).map { Optional($1.at.timeIntervalSince($0.at)) }
-        let buckets = Dictionary(grouping: samples.indices) { Int((samples[$0].at.timeIntervalSince(from) / width).rounded(.down)) }
+        let buckets: [Int: [Int]] = width > 0
+            ? Dictionary(grouping: samples.indices) { Int((samples[$0].at.timeIntervalSince(from) / width).rounded(.down)) }
+            : (samples.isEmpty ? [:] : [0: Array(samples.indices)])
         let chart = buckets.keys.sorted().map { index in
             let group = buckets[index]!.map { samples[$0] }
             let series = buckets[index]!.map { (samples[$0].sample.system, spans[$0]) }

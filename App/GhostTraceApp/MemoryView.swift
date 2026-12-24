@@ -17,6 +17,8 @@ struct MemoryView: View {
     @State private var investigation: MemoryInvestigation?
     @State private var problem: ServiceError?
     @State private var busy = false
+    @State private var task: Task<Void, Never>?
+    @State private var requestGeneration = 0
     private let client = RecorderClient(timeout: 30)
     private static let gb = Double(1 << 30)
 
@@ -87,13 +89,17 @@ struct MemoryView: View {
 
     /// The client blocks on IPC, so it runs off the main actor.
     private func run() {
+        task?.cancel()
+        requestGeneration += 1
+        let generation = requestGeneration
         busy = true
         let now = Date()
         let (client, window) = (client, DateInterval(start: now.addingTimeInterval(-span.seconds), end: now))
-        Task {
+        task = Task {
             let result = await Task.detached {
                 Result { (try client.resources(window, top: 10, points: 120), try client.investigateMemory(window)) }
             }.value
+            guard !Task.isCancelled, generation == requestGeneration else { return }
             switch result {
             case .success(let (newSummary, newInvestigation)):
                 (summary, investigation, problem) = (newSummary, newInvestigation, nil)

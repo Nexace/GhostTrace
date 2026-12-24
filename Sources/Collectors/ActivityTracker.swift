@@ -84,8 +84,7 @@ public struct ActivityTracker: Sendable {
             totals.networkSpans += 1
             totals.networkIn += moved.0
             totals.networkOut += moved.1
-            if seconds > 0 {
-                let rate = UInt64(Double(moved.0 + moved.1) / seconds)
+            if let rate = Self.rate(bytes: moved.0 + moved.1, seconds: seconds) {
                 result.networkRate = rate
                 totals.networkPeak = max(totals.networkPeak, rate)
                 if (rate >= Self.busyRate) != networkBusy {
@@ -102,8 +101,7 @@ public struct ActivityTracker: Sendable {
             totals.diskSpans += 1
             totals.diskRead += moved.0
             totals.diskWritten += moved.1
-            if seconds > 0 {
-                let rate = UInt64(Double(moved.0 + moved.1) / seconds)
+            if let rate = Self.rate(bytes: moved.0 + moved.1, seconds: seconds) {
                 result.diskRate = rate
                 totals.diskPeak = max(totals.diskPeak, rate)
                 if (rate >= Self.busyRate) != diskBusy {
@@ -143,6 +141,13 @@ public struct ActivityTracker: Sendable {
 
     /// Bytes moved on a pair of counters, or nil if either went backwards: within one recorder life that is an interface or
     /// drive disappearing, and counting the whole current total would fake a spike.
+    private static func rate(bytes: UInt64, seconds: TimeInterval) -> UInt64? {
+        guard seconds > 0 else { return nil }
+        let value = Double(bytes) / seconds
+        guard value.isFinite, value >= 0 else { return nil }
+        return value >= Double(UInt64.max) ? .max : UInt64(value)
+    }
+
     private func bytesMoved(_ before: (UInt64, UInt64), _ now: (UInt64, UInt64)) -> (UInt64, UInt64)? {
         let first = Counter.delta(now.0, since: before.0), second = Counter.delta(now.1, since: before.1)
         return first.reset || second.reset ? nil : (first.bytes, second.bytes)

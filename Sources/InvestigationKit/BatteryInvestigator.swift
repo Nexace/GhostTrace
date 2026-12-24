@@ -139,7 +139,7 @@ public enum BatteryInvestigator {
         let (first, last) = (run.first!, run.last!)
         let (startCharge, endCharge) = (first.sample.system!.charge!, last.sample.system!.charge!)
         let hours = last.at.timeIntervalSince(first.at) / 3600
-        let drain = max(0, Double(startCharge - endCharge)) / hours
+        let drain = hours > 0 ? max(0, Double(startCharge - endCharge)) / hours : 0
         let span = ResourceAnalyzer.duration(last.at.timeIntervalSince(first.at))
         let naps = allNaps.filter { $0.sleep.occurredAt > first.at && $0.wake.occurredAt < last.at }
         var limits: [Limit] = []
@@ -245,7 +245,9 @@ public enum BatteryInvestigator {
 
     /// `15`, `7.5`.
     private static func number(_ value: Double) -> String {
+        guard value.isFinite else { return "0" }
         let tenths = (value * 10).rounded() / 10
+        guard tenths.isFinite else { return "0" }
         return tenths == tenths.rounded() ? "\(Int(tenths))" : String(format: "%.1f", tenths)
     }
 }

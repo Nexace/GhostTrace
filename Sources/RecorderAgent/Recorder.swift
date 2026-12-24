@@ -42,6 +42,11 @@ actor Recorder {
     private let writer: DispatchQueue
     private var timers: [any DispatchSourceTimer] = []
     private var pausedAt: Date?
+    private var shuttingDown = false
+    private var isTransitioning = false
+    private var transitionWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isImportingPowerLog = false
+    private var powerLogWaiters: [CheckedContinuation<Void, Never>] = []
     /// When "Record System Activity" was turned off; nil while on. The span becomes a `system_monitor_off` gap when it's turned on.
     private var systemOffAt: Date?
     private var monitor = AlertMonitor()
@@ -127,12 +132,23 @@ actor Recorder {
         if pausedAt == nil, let saved = try store.state(Key.fseventsCheckpoint)?.split(separator: " "), saved.count == 2,
            let id = UInt64(saved[0]), let savedAt = Int64(saved[1]).map(Date.init(milliseconds:)) {
             // Changes recorded live after the checkpoint (a crash between heartbeats) aren't replayed a second time.
-            let recorded = (try? allEvents(from: savedAt.addingTimeInterval(-1), to: clock.now(), kinds: [.fileChange]))?
-                .compactMap { $0.payload["fsevent_id"].flatMap(UInt64.init) }.max()
+            let recorded: UInt64?
+            do {
+                recorded = try allEvents(from: savedAt.addingTimeInterval(-1), to: clock.now(), kinds: [.fileChange])
+                    .compactMap { $0.payload["fsevent_id"].flatMap(UInt64.init) }.max()
+            } catch {
+                log("full FSEvents dedup scan failed (\(error)); checking latest page")
+                let latest = try? store.page(EventQuery(from: savedAt.addingTimeInterval(-1), to: clock.now(), kind: .fileChange, limit: EventQuery.maxLimit, newestFirst: true)).events
+                recorded = latest?.compactMap { $0.payload["fsevent_id"].flatMap(UInt64.init) }.max()
+            }
             // A change still in FSEvents' ~1 s delivery delay at the checkpoint happened just before it.
             watcher.replayChanges(since: max(id, recorded ?? 0), from: savedAt.addingTimeInterval(-5))
         }
-        if pausedAt == nil { await startCollectors() }
+        guard !shuttingDown else { return }
+        await withTransitionLock {
+            if pausedAt == nil, !shuttingDown { await startCollectors() }
+        }
+        guard !shuttingDown else { return }
         let (store, clock, watcher) = (store, clock, watcher)
         timers = [
             // Every 5 min: a crash's gap may start up to 5 min early, which overstates rather than hides missed time.
@@ -153,6 +169,12 @@ actor Recorder {
     }
 
     func shutdown() async {
+        guard !shuttingDown else { return }
+        shuttingDown = true
+        // Take the transition lock so a start, pause or resume suspended in collector start/stop finishes first
+        // and cannot restart collectors after they are stopped here.
+        await acquireTransitionLock()
+        defer { releaseTransitionLock() }
         // Read while the stream still runs; stopping it clears the checkpoint.
         let checkpoint = watcher.checkpoint
         for collector in collectors { await collector.stop() }
@@ -172,6 +194,8 @@ actor Recorder {
     }
 
     func handle(_ request: Request) async -> Response {
+        // Nothing may be written (or collectors restarted by resume) once the clean stop is under way.
+        guard !shuttingDown else { return .failure(.recorderNotRunning, "The recorder is shutting down.") }
         do {
             if request.client == .mcp {
                 if let refusal = request.mcpRefusal(accessAllowed: try mcpAccess()) { return Response(error: refusal) }
@@ -306,8 +330,19 @@ actor Recorder {
         }
     }
 
-    /// Imports powerd's sleep/wake lines. Returns why the log wasn't read, or nil. Skipped while paused: pausing stops all recording.
+    /// Imports powerd's sleep/wake lines. Returns why the log wasn't read, or nil. Skipped while paused or shutting down.
     private func importPowerLog() async -> String? {
+        guard !shuttingDown else { return "recorder is shutting down" }
+        guard pausedAt == nil else { return "recording is paused" }
+        while isImportingPowerLog {
+            await withCheckedContinuation { powerLogWaiters.append($0) }
+        }
+        isImportingPowerLog = true
+        defer {
+            isImportingPowerLog = false
+            if !powerLogWaiters.isEmpty { powerLogWaiters.removeFirst().resume() }
+        }
+        guard !shuttingDown else { return "recorder is shutting down" }
         guard pausedAt == nil else { return "recording is paused" }
         let readAt = Date(roundingToMilliseconds: clock.now())
         do {
@@ -317,6 +352,7 @@ actor Recorder {
                 PowerLog.parse(try PowerLog.read(), since: previousThrough?.addingTimeInterval(-3600), clock: clock)
             }.value
             defer { releaseFreeMemory() }
+            guard !shuttingDown else { return "recorder is shutting down" }
             guard pausedAt == nil else { return "recording is paused" }
             if let previousThrough, let first = snapshot.coversFrom, first > previousThrough {
                 try store.insert([.gap(from: previousThrough, to: first, reason: .powerLogHole,
@@ -327,7 +363,10 @@ actor Recorder {
             if let first = snapshot.coversFrom, try store.state(Key.powerLogSince).flatMap(Int64.init).map({ first.milliseconds < $0 }) ?? true {
                 try store.setState(Key.powerLogSince, String(first.milliseconds))
             }
-            try store.setState(Key.powerLogThrough, String(readAt.milliseconds))
+            let currentThrough = try store.state(Key.powerLogThrough).flatMap(Int64.init) ?? Int64.min
+            if readAt.milliseconds > currentThrough {
+                try store.setState(Key.powerLogThrough, String(readAt.milliseconds))
+            }
             powerLog = CapabilityStatus(id: powerLog.id, name: powerLog.name, state: .observed,
                                         detail: "Read at \(GhostTraceJSON.string(from: readAt)): \(snapshot.events.count) sleep, wake and wake-request entries since the previous read, \(added) new.")
             return nil
@@ -469,6 +508,7 @@ actor Recorder {
     private func startCollectors() async {
         let (ingestor, feed) = (ingestor, feed)
         for collector in collectors {
+            guard !shuttingDown else { return }
             do {
                 try await collector.start { [weak self] event in
                     ingestor.submit(event)
@@ -488,28 +528,51 @@ actor Recorder {
         }
     }
 
+    private func acquireTransitionLock() async {
+        while isTransitioning {
+            await withCheckedContinuation { transitionWaiters.append($0) }
+        }
+        isTransitioning = true
+    }
+
+    private func releaseTransitionLock() {
+        isTransitioning = false
+        if !transitionWaiters.isEmpty { transitionWaiters.removeFirst().resume() }
+    }
+
+    /// Serializes collector state transitions (start, pause, resume, shutdown) across their awaits.
+    private func withTransitionLock<T>(_ body: () async throws -> T) async rethrows -> T {
+        await acquireTransitionLock()
+        defer { releaseTransitionLock() }
+        return try await body()
+    }
+
     /// Persisted, so a restarted recorder stays paused until the user resumes it. Collectors are stopped, not just
     /// ignored, so a paused recorder does no sampling or watching at all.
     private func pause() async throws {
-        guard pausedAt == nil else { return }
-        record("paused")
-        let now = Date(roundingToMilliseconds: clock.now())
-        try store.setState(Key.pausedAt, String(now.milliseconds))
-        ingestor.isPaused = true
-        pausedAt = now
-        for collector in collectors { await collector.stop() }
-        // File changes made while paused aren't replayed later.
-        try store.setState(Key.fseventsCheckpoint, nil)
+        try await withTransitionLock {
+            guard !shuttingDown, pausedAt == nil else { return }
+            record("paused")
+            let now = Date(roundingToMilliseconds: clock.now())
+            try store.setState(Key.pausedAt, String(now.milliseconds))
+            ingestor.isPaused = true
+            pausedAt = now
+            for collector in collectors { await collector.stop() }
+            // File changes made while paused aren't replayed later.
+            try store.setState(Key.fseventsCheckpoint, nil)
+        }
     }
 
     private func resume() async throws {
-        guard let since = pausedAt else { return }
-        ingestor.isPaused = false
-        ingestor.submit(.gap(from: since, to: clock.now(), reason: .paused, provenance: "Recording was paused by the user.", clock: clock))
-        record("resumed")
-        try store.setState(Key.pausedAt, nil)
-        pausedAt = nil
-        await startCollectors()
+        try await withTransitionLock {
+            guard !shuttingDown, let since = pausedAt else { return }
+            ingestor.isPaused = false
+            ingestor.submit(.gap(from: since, to: clock.now(), reason: .paused, provenance: "Recording was paused by the user.", clock: clock))
+            record("resumed")
+            try store.setState(Key.pausedAt, nil)
+            pausedAt = nil
+            await startCollectors()
+        }
     }
 
     /// Persisted like a pause. Off stops only system readings, alerts and `nettop`; memory, wakes, launches and file changes go on.
