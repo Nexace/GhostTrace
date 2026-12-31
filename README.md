@@ -137,7 +137,7 @@ ghosttrace investigate wake --last 24h
 | `memory`, `system` | Memory, or CPU/GPU/network/disk/battery, over a window |
 | `watch add/remove/list` | Choose which folders' changes are recorded |
 | `config --sample-interval 60s`, `config --system on\|off` | Sampling interval; the system monitor switch |
-| `export --last 7d --output FILE` | All events as one JSON file; watched paths hashed unless `--include-sensitive` |
+| `export --last 7d --output FILE` | All events as one JSON file; watched paths hashed unless `--include-sensitive`. `--output` creates an owner-only file and refuses to overwrite or follow a symlink |
 | `pause`, `resume` | Stop and restart recording; the paused span is stored as a gap |
 | `logs --last 1h` | The recorder's own diagnostics from the unified log |
 | `mcp`, `mcp allow`, `mcp deny` | The MCP server, and turning agent access on or off |
@@ -170,13 +170,13 @@ It has ten tools:
 - `investigate_network`
 - `investigate_disk`
 
-None of them can pause the recorder or change what it watches. Answers carry event ids and confidence labels for the agent to cite. Listings hide watched paths. Every agent request appears in `ghosttrace logs`. Whatever an agent reads may be sent to its model provider, so read [docs/privacy.md](docs/privacy.md) before allowing it. `ghosttrace mcp deny` turns access off again, also for agents already connected.
+None of them can pause the recorder or change what it watches. Answers carry event ids and confidence labels for the agent to cite. Watched paths are hashed in `get_recording_status`, event listings, `get_event`, `investigate_file_change` and `investigate_disk`, the same way exports hash them. Every agent request appears in `ghosttrace logs`. Whatever an agent reads may be sent to its model provider, so read [docs/privacy.md](docs/privacy.md) before allowing it. `ghosttrace mcp deny` turns access off again, also for agents already connected.
 
 ## Privacy
 
 - **What it never reads:** file contents, keystrokes and screen content.
 - **What it keeps:**
-  - for file changes, only the path and the kind of change, under folders you chose (marked sensitive, hashed in exports);
+  - for file changes, only the path and the kind of change, under folders you chose (marked sensitive, hashed in exports and in MCP answers);
   - from the power log, only sleep, wake and wake-request lines.
 - **What it never asks for:** Full Disk Access, privileged entitlements and Endpoint Security, so the process behind a file change is never known for sure.
 - **Who can read the data:** the database is owner-only and is served only to programs running as you and signed by the same team, and to AI agents only after you allow them.

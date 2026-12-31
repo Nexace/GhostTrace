@@ -96,7 +96,7 @@ Processes that started after the rise are never considered. Recorder gaps during
 - sensitive events' subject paths;
 - any `payload["path"]`.
 
-`--include-sensitive` keeps them. `--output` creates the file with mode 0600 and refuses to overwrite.
+`--include-sensitive` keeps them. `--output` creates the file with `O_CREAT | O_EXCL | O_NOFOLLOW` and mode 0600, so it refuses to overwrite an existing file or follow a symlink.
 
 ## IPC
 

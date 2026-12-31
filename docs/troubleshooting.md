@@ -15,7 +15,7 @@ Start with `ghosttrace status` and `ghosttrace logs --last 1h`.
 | An agent says GhostTrace access is off | Agent access starts off | `ghosttrace mcp allow`. `ghosttrace mcp deny` revokes it. |
 | An agent can't start `ghosttrace mcp` | The agent's config points at an unsigned or moved CLI | Register the signed CLI's absolute path, e.g. `claude mcp add ghosttrace -- /path/to/ghosttrace mcp`. |
 | `This recorder predates …` | The app and the CLI are from different builds | Reinstall the app and re-sign the CLI from the same build. |
-| Gatekeeper refuses the app on another Mac | The release zip is signed for development and not notarized | See README, Packaging. Notarization needs a Developer ID. |
+| Gatekeeper refuses the app on another Mac | The release zip is signed for development and not notarized | See README, Install. Notarization needs a Developer ID. |
 | No alert banners | Notifications for GhostTrace are off in System Settings, Show Alerts is off in the menu, or the menu bar app isn't running | Allow notifications for GhostTrace and tick Show Alerts. Alerts are stored either way: `ghosttrace events --kind alert`, or the Timeline. |
 | A System tile says Not available | macOS doesn't give that reading on this Mac (for example no battery on a desktop), or no check has run yet | The tile shows the reason, and `ghosttrace status` lists the capability rows. Nothing is guessed or shown as zero. |
 | The System pane or `ghosttrace system` is empty or says "not recorded" | Record System Activity is off (menu, the pane toggle, or `ghosttrace config --system on`) | Turn it on. The off span appears as a `system_monitor_off` gap, and investigators call it missing data. |

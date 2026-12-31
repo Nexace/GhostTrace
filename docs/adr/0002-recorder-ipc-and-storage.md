@@ -23,8 +23,8 @@ Date: 2026-10-27. Status: accepted.
 - Migrations are append-only SQL strings keyed by `PRAGMA user_version`. A database newer than the build is refused and left untouched.
 - Duplicates: `INSERT OR IGNORE` on the event id, so a retried batch can't double-store.
 - Order is `occurred_at`, then `seq`. Pagination uses the opaque cursor `"<occurred_at ms>.<seq>"`.
-- Recovery: if `PRAGMA quick_check` fails, or the file isn't a database, the file and its WAL/SHM are renamed to `events.sqlite.corrupt-<unix time>` (never deleted). A fresh database is created and a `storage_recovered` marker is recorded.
-- Retention: an hourly purge of events older than 30 days, then of the oldest rows beyond 1,000,000.
+- Recovery: if `PRAGMA quick_check` fails, or the file isn't a database, the file and its WAL/SHM are renamed to `events.sqlite.corrupt-<unix time>` (never deleted). If that name is taken, a short UUID suffix is added. The moved-aside files are set to mode 0600. A fresh database is created and a `storage_recovered` marker is recorded.
+- Retention: a daily purge of events that occurred before the 30-day cutoff and, for intervals, also ended before it, then of the oldest rows beyond 1,000,000. An interval whose `ended_at` is still inside the retention window is kept.
 
 ## Coverage and gaps
 
