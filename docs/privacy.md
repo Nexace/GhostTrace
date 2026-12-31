@@ -17,16 +17,16 @@ No keystrokes, screen content, clipboard, browser history, messages, microphone,
 
 ## Where it is stored and who can read it
 
-- `~/Library/Application Support/GhostTrace` (folder 0700, database files 0600). Kept 30 days, at most 1,000,000 rows.
+- `~/Library/Application Support/GhostTrace` (folder 0700, database files 0600). Kept 30 days, at most 1,000,000 rows. A corrupt database is moved aside as `events.sqlite.corrupt-*` (and its `-wal`/`-shm` files) with mode 0600, never deleted.
 - Only the recorder opens the database. Under launchd it answers over XPC only to programs signed by the same Apple team (the app, the signed CLI). A terminal recorder uses a socket that only your user can open.
 - No network listener, no telemetry, no update checks.
 
 ## Leaving the Mac
 
 Data leaves only when you make it:
-- `ghosttrace export` writes a file. Watched paths are replaced by a short hash unless you add `--include-sensitive`.
+- `ghosttrace export` writes a file. Watched paths are replaced by a short hash unless you add `--include-sensitive`. `--output` creates the file owner-only and refuses to overwrite an existing file or follow a symlink.
 - `--json` output goes wherever you send it.
-- **AI agents (MCP).** `ghosttrace mcp` lets an agent you configured read the recording. It is off until you run `ghosttrace mcp allow`, and `ghosttrace mcp deny` turns it off again, also for agents already connected. Agents can only read: they cannot pause, change settings or watches, or delete anything. Event listings hide watched paths as exports do; a file-change investigation returns the paths under the one the agent asked about. Each agent request is logged (`ghosttrace logs`), and allowing or denying is recorded as an event. **What the agent does with the answers is up to the agent:** most send them to a cloud model. System data (battery, network totals, `nettop` process names, energy and disk I/O) is part of what an allowed agent can read. Allow access only for agents you'd trust with your app usage, wake times and watched paths.
+- **AI agents (MCP).** `ghosttrace mcp` lets an agent you configured read the recording. It is off until you run `ghosttrace mcp allow`, and `ghosttrace mcp deny` turns it off again, also for agents already connected. Agents can only read: they cannot pause, change settings or watches, or delete anything. Watched paths are hashed the same way exports hash them: in `get_recording_status`, event listings, `investigate_file_change` (the requested path, the covering watch, each change, findings, limits and evidence) and `investigate_disk` watched-folder findings. Each agent request is logged (`ghosttrace logs`), and allowing or denying is recorded as an event. **What the agent does with the answers is up to the agent:** most send them to a cloud model. System data (battery, network totals, `nettop` process names, energy and disk I/O) is part of what an allowed agent can read. Allow access only for agents you'd trust with your app usage and wake times.
 
 ## Turning system recording off
 

@@ -40,7 +40,7 @@ FSEvents event ids persist across restarts and reboots, and a stream created wit
 
 ## Migration safety
 
-- Before an upgrade (existing schema older than the build), the database is copied with `VACUUM INTO` to `events.sqlite.pre-v<N>-<unix time>` (mode 0600, never deleted automatically). The recorder records a `storage_migrated` marker naming it.
+- Before an upgrade (existing schema older than the build), the database is copied with `VACUUM INTO` to `events.sqlite.pre-v<N>-<unix time>` (mode 0600, never deleted automatically). If that name is taken, a short UUID suffix is added. The recorder records a `storage_migrated` marker naming it.
 - A migration that fails is rolled back explicitly (`sqlite3_exec` stops at the failing statement and leaves the transaction open), so the file stays at the old version with its data. The recorder then fails to start and says why in the unified log.
 - The database, WAL and SHM are set to 0600 at every open. This fixes files created before the recorder set `umask 077`.
 
